@@ -64,7 +64,7 @@ livekit-datatrack = { version = "0.3.0", path = "livekit-datatrack" }
 livekit-telemetry = { version = "0.3.0", path = "livekit-telemetry" }
 livekit-signaling = { version = "0.3.0", path = "livekit-signaling" }
 livekit-token = { version = "0.5.0", path = "livekit-token" }
-livekit-token-source = { version = "0.2.0", path = "livekit-token-source" }
+livekit-token-source = { version = "0.2.1", path = "livekit-token-source" }
 livekit-common = { version = "0.2.0", path = "livekit-common" }
 livekit-data-stream = { version = "0.3.0", path = "livekit-data-stream" }
 livekit-net = { version = "0.2.0", path = "livekit-net" }
