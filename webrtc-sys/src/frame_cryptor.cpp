@@ -21,6 +21,7 @@
 
 #include "absl/types/optional.h"
 #include "api/make_ref_counted.h"
+#include "api/media_types.h"
 #include "livekit/peer_connection.h"
 #include "livekit/peer_connection_factory.h"
 #include "livekit/packet_trailer.h"
@@ -133,8 +134,12 @@ FrameCryptor::FrameCryptor(
       participant_id_(participant_id),
       key_provider_(key_provider),
       sender_(sender) {
+  // The sender's media type, not its track's kind: the track can already be
+  // detached (RtcSession::close removes every sender's track before closing the
+  // publisher, also one whose publish is still completing), and track() is then
+  // null.
   auto mediaType =
-      sender->track()->kind() == "audio"
+      sender->media_type() == webrtc::MediaType::AUDIO
           ? webrtc::FrameCryptorTransformer::MediaType::kAudioFrame
           : webrtc::FrameCryptorTransformer::MediaType::kVideoFrame;
   e2ee_transformer_ = webrtc::scoped_refptr<webrtc::FrameCryptorTransformer>(
@@ -156,7 +161,7 @@ FrameCryptor::FrameCryptor(
       key_provider_(key_provider),
       receiver_(receiver) {
   auto mediaType =
-      receiver->track()->kind() == "audio"
+      receiver->media_type() == webrtc::MediaType::AUDIO
           ? webrtc::FrameCryptorTransformer::MediaType::kAudioFrame
           : webrtc::FrameCryptorTransformer::MediaType::kVideoFrame;
   e2ee_transformer_ = webrtc::scoped_refptr<webrtc::FrameCryptorTransformer>(
