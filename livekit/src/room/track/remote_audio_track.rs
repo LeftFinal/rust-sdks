@@ -36,7 +36,9 @@ impl Debug for RemoteAudioTrack {
 }
 
 impl RemoteAudioTrack {
-    pub(crate) fn new(sid: TrackSid, name: String, rtc_track: RtcAudioTrack) -> Self {
+    // Public so that a peer connection outside a room (livekit-ffi's direct links) can hand its
+    // tracks to the same audio streams a room's are read through.
+    pub fn new(sid: TrackSid, name: String, rtc_track: RtcAudioTrack) -> Self {
         Self {
             inner: Arc::new(super::new_inner(
                 sid,

@@ -74,7 +74,9 @@ impl Stream for SubscribeTimingEventStream {
 }
 
 impl RemoteVideoTrack {
-    pub(crate) fn new(sid: TrackSid, name: String, rtc_track: RtcVideoTrack) -> Self {
+    // Public so that a peer connection outside a room (livekit-ffi's direct links) can hand its
+    // tracks to the same video streams a room's are read through.
+    pub fn new(sid: TrackSid, name: String, rtc_track: RtcVideoTrack) -> Self {
         Self {
             inner: Arc::new(super::new_inner(
                 sid,
