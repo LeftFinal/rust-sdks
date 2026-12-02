@@ -19,7 +19,7 @@
 //! kind are `^`: a camera and a screen share have the same. Candidates are component 1 only (RTP and RTCP share it), without the
 //! related address, which ICE does not use.
 
-use std::fmt::Write as _;
+use std::{collections::HashMap, fmt::Write as _};
 
 pub const VERSION: &str = "P1";
 
@@ -278,7 +278,15 @@ impl ParsedSection {
 
 /// Cuts a session description libwebrtc wrote down to a blob, with the candidates gathered for it
 /// (as `candidate:` lines; those of another ICE generation are left out by the caller).
-pub fn compact(sdp: &str, kind: Kind, candidates: &[String]) -> Result<String, String> {
+///
+/// A section's label is what `labels` names its media id, the sender's own track; else its msid's, which
+/// for a section that was received in before it was sent in is the transceiver's random id.
+pub fn compact(
+    sdp: &str,
+    kind: Kind,
+    candidates: &[String],
+    labels: &HashMap<String, String>,
+) -> Result<String, String> {
     let mut ufrag = None;
     let mut pwd = None;
     let mut setup = None;
@@ -429,7 +437,12 @@ pub fn compact(sdp: &str, kind: Kind, candidates: &[String]) -> Result<String, S
             return Err(format!("a media id this form cannot hold: {:?}", section.mid));
         }
         let direction = if section.rejected { "x" } else { section.direction.unwrap_or("sr") };
-        let label = section.label.as_deref().filter(|label| plain(label)).unwrap_or("-");
+        let label = labels
+            .get(&section.mid)
+            .map(String::as_str)
+            .or(section.label.as_deref())
+            .filter(|label| plain(label))
+            .unwrap_or("-");
         let (ssrc, rtx_ssrc) = match section.fid {
             Some((primary, rtx)) => (Some(primary), Some(rtx)),
             None => (section.ssrcs.first().copied(), None),
@@ -726,7 +739,7 @@ a=ssrc-group:FID 555 666\r\na=ssrc:555 cname:x\r\na=ssrc:666 cname:x\r\n";
             "candidate:796120592 1 udp 2122194687 169.254.29.206 50002 typ host generation 0".to_string(),
             "candidate:842163049 1 udp 1677729535 203.0.113.7 61000 typ srflx raddr 192.168.1.20 rport 50000 generation 0".to_string(),
         ];
-        let blob = compact(OFFER, Kind::Offer, &candidates).unwrap();
+        let blob = compact(OFFER, Kind::Offer, &candidates, &HashMap::new()).unwrap();
         assert!(blob.len() < 600, "{} bytes: {}", blob.len(), blob);
         assert!(!blob.contains("raddr"));
         let parsed = parse(&blob).unwrap();
@@ -750,7 +763,7 @@ a=ssrc-group:FID 555 666\r\na=ssrc:555 cname:x\r\na=ssrc:666 cname:x\r\n";
         assert!(sdp.contains("a=candidate:435653019 1 tcp 1845501695 2001:db8::1 9 typ host tcptype active generation 0\r\n"));
         assert!(sdp.contains("a=ssrc-group:FID 555 666\r\n"));
         // Compacting the rebuilt description gives the same blob, save the candidates it carries anew.
-        let again = compact(&sdp, Kind::Offer, &[]).unwrap();
+        let again = compact(&sdp, Kind::Offer, &[], &HashMap::new()).unwrap();
         assert_eq!(parse(&again).unwrap().sections, parsed.sections);
     }
 

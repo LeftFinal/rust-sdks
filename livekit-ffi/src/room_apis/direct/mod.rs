@@ -57,9 +57,11 @@ use livekit::{
             native::PeerConnectionFactoryExt, ContinualGatheringPolicy, IceServer, RtcConfiguration,
         },
         rtp_sender::RtpSender,
+        rtp_transceiver::{RtpTransceiverDirection, RtpTransceiverInit},
         session_description::{SdpType, SessionDescription},
         stats::{IceCandidateType, RtcStats},
         video_source::RtcVideoSource,
+        MediaType,
     },
 };
 use parking_lot::Mutex;
@@ -125,6 +127,8 @@ struct State {
     senders: Vec<(String, RtpSender, FrameCryptor)>,
     receivers: HashMap<String, FrameCryptor>,
     key_index: i32,
+    // Whether the link's senders send nothing for now: a call measures the path before it moves its media onto it.
+    paused: bool,
     local_ufrag: Option<String>,
     candidates: Vec<String>,
     gathering_complete: bool,
@@ -356,6 +360,22 @@ impl Link {
 
     /// Gives out the pending description once its candidates are all in; `round` forces out a
     /// round's description that waited long enough, with what it has.
+    /// By media id, the label of the track this side sends in it: a track that took over a section it
+    /// only received in keeps that section's random sender id as its msid, which says nothing.
+    fn sender_labels(&self) -> HashMap<String, String> {
+        let ours: Vec<String> =
+            self.state.lock().senders.iter().map(|(label, _, _)| label.clone()).collect();
+        self.pc
+            .transceivers()
+            .into_iter()
+            .filter_map(|transceiver| {
+                let mid = transceiver.mid()?;
+                let id = transceiver.sender().track()?.id();
+                ours.contains(&id).then_some((mid, id))
+            })
+            .collect()
+    }
+
     fn send_blob(&self, round: Option<u64>) {
         let mut state = self.state.lock();
         let Some(pending) = state.pending.as_ref() else { return };
@@ -373,7 +393,7 @@ impl Link {
         let pending = state.pending.take().expect("checked above");
         drop(state);
 
-        match blob::compact(&pending.sdp, pending.kind, &candidates) {
+        match blob::compact(&pending.sdp, pending.kind, &candidates, &self.sender_labels()) {
             Ok(blob) => self.emit(
                 EVENT_GATHERED,
                 if pending.kind == blob::Kind::Offer { 1 } else { 2 },
@@ -500,11 +520,31 @@ impl Link {
             sender.clone(),
         );
         self.watch_cryptor(&cryptor, 's', label);
-        let mut state = self.state.lock();
-        cryptor.set_key_index(state.key_index);
-        cryptor.set_enabled(true);
-        state.senders.push((label.to_string(), sender, cryptor));
+        let paused = {
+            let mut state = self.state.lock();
+            cryptor.set_key_index(state.key_index);
+            cryptor.set_enabled(true);
+            state.senders.push((label.to_string(), sender.clone(), cryptor));
+            state.paused
+        };
+        if paused {
+            set_active(&sender, false);
+        }
         OK
+    }
+
+    fn set_sending(&self, sending: bool) -> i32 {
+        let senders: Vec<RtpSender> = {
+            let mut state = self.state.lock();
+            state.paused = !sending;
+            state.senders.iter().map(|(_, sender, _)| sender.clone()).collect()
+        };
+        // Outside the lock: a sender's parameters are set on the signaling thread, whose callbacks take it.
+        if senders.iter().all(|sender| set_active(sender, sending)) {
+            OK
+        } else {
+            ERR_FAILED
+        }
     }
 
     fn close(&self) {
@@ -528,6 +568,26 @@ impl Link {
             cryptor.set_enabled(false);
         }
         self.pc.close();
+    }
+}
+
+/// Turns a sender's encodings on or off: off, nothing goes out on it and the track stays negotiated,
+/// so that turning it back on needs no new description.
+fn set_active(sender: &RtpSender, active: bool) -> bool {
+    let mut parameters = sender.parameters();
+    for encoding in parameters.encodings.iter_mut() {
+        encoding.active = active;
+    }
+    match sender.set_parameters(parameters) {
+        Ok(()) => true,
+        Err(error) => {
+            log::warn!(
+                "a direct link's sender could not be turned {}: {}",
+                if active { "on" } else { "off" },
+                error
+            );
+            false
+        }
     }
 }
 
@@ -785,6 +845,39 @@ pub unsafe extern "C" fn polar_direct_link_remove(link_id: u64, label: *const c_
                 ERR_FAILED
             }
         }
+    })
+}
+
+/// Reserves a media section of a kind that this side does not send on (yet), for the other side to send
+/// in: only the side that offers ever offers, so the offer has to hold a section for whatever the answer
+/// may come to send. A track added later of the same kind takes the section over.
+#[no_mangle]
+pub extern "C" fn polar_direct_link_receive(link_id: u64, video: bool) -> i32 {
+    guarded(|| {
+        let Some(link) = link(link_id) else { return ERR_NO_LINK };
+        let kind = if video { MediaType::Video } else { MediaType::Audio };
+        let init = RtpTransceiverInit {
+            direction: RtpTransceiverDirection::RecvOnly,
+            stream_ids: vec![blob::STREAM.to_string()],
+            send_encodings: Vec::new(),
+        };
+        match link.pc.add_transceiver_for_media(kind, init) {
+            Ok(_) => OK,
+            Err(error) => {
+                link.fail(&format!("a section to receive in could not be added: {}", error));
+                ERR_FAILED
+            }
+        }
+    })
+}
+
+/// Sends on the link's tracks, or stops sending on all of them for now (and on any added meanwhile),
+/// without a new description: for measuring a path before media moves onto it, and leaving it again.
+#[no_mangle]
+pub extern "C" fn polar_direct_link_set_sending(link_id: u64, sending: bool) -> i32 {
+    guarded(|| {
+        let Some(link) = link(link_id) else { return ERR_NO_LINK };
+        link.set_sending(sending)
     })
 }
 
