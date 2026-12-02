@@ -27,7 +27,7 @@
 pub mod blob;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::{c_char, CStr},
     panic::{self, AssertUnwindSafe},
     sync::{
@@ -59,7 +59,7 @@ use livekit::{
         rtp_sender::RtpSender,
         rtp_transceiver::{RtpTransceiverDirection, RtpTransceiverInit},
         session_description::{SdpType, SessionDescription},
-        stats::{IceCandidateType, RtcStats},
+        stats::{CandidatePairStats, IceCandidatePairState, IceCandidateType, RtcStats},
         video_source::RtcVideoSource,
         MediaType,
     },
@@ -114,6 +114,8 @@ pub struct PolarDirectStats {
     /// 0 unknown, 1 UDP, 2 TCP.
     pub local_protocol: i32,
     pub remote_protocol: i32,
+    /// RTP packets received on every track together: what tells media still comes, apart from RTCP and checks.
+    pub rtp_packets_received: u64,
 }
 
 struct Pending {
@@ -127,6 +129,10 @@ struct State {
     senders: Vec<(String, RtpSender, FrameCryptor)>,
     receivers: HashMap<String, FrameCryptor>,
     key_index: i32,
+    // Labels whose track was taken off its sender, which keeps its section for the same label to come back to.
+    idle: HashSet<String>,
+    // By media id, the label sent in it, kept once known: a label keeps its section for the link's life.
+    section_labels: HashMap<String, String>,
     // Whether the link's senders send nothing for now: a call measures the path before it moves its media onto it.
     paused: bool,
     local_ufrag: Option<String>,
@@ -362,10 +368,12 @@ impl Link {
     /// round's description that waited long enough, with what it has.
     /// By media id, the label of the track this side sends in it: a track that took over a section it
     /// only received in keeps that section's random sender id as its msid, which says nothing.
+    /// A section whose track is off for now keeps the label it had, from what was learnt while it was on.
     fn sender_labels(&self) -> HashMap<String, String> {
         let ours: Vec<String> =
             self.state.lock().senders.iter().map(|(label, _, _)| label.clone()).collect();
-        self.pc
+        let now: Vec<(String, String)> = self
+            .pc
             .transceivers()
             .into_iter()
             .filter_map(|transceiver| {
@@ -373,7 +381,10 @@ impl Link {
                 let id = transceiver.sender().track()?.id();
                 ours.contains(&id).then_some((mid, id))
             })
-            .collect()
+            .collect();
+        let mut state = self.state.lock();
+        state.section_labels.extend(now);
+        state.section_labels.clone()
     }
 
     fn send_blob(&self, round: Option<u64>) {
@@ -502,8 +513,32 @@ impl Link {
     }
 
     fn add_track(self: &Arc<Self>, label: &str, track: MediaStreamTrack) -> i32 {
-        if self.state.lock().senders.iter().any(|(l, _, _)| l == label) {
-            return ERR_ARGUMENT;
+        // A label sent before goes back onto its own sender and section, which the other side already reads as
+        // that label: no new description, and a section is never taken over by another label.
+        let again = {
+            let state = self.state.lock();
+            match state.senders.iter().find(|(l, _, _)| l == label) {
+                Some((_, sender, _)) if state.idle.contains(label) => Some(sender.clone()),
+                Some(_) => return ERR_ARGUMENT,
+                None => None,
+            }
+        };
+        if let Some(sender) = again {
+            return match sender.set_track(Some(track)) {
+                Ok(()) => {
+                    let paused = {
+                        let mut state = self.state.lock();
+                        state.idle.remove(label);
+                        state.paused
+                    };
+                    set_active(&sender, !paused);
+                    OK
+                }
+                Err(error) => {
+                    self.fail(&format!("putting {} back failed: {}", label, error));
+                    ERR_FAILED
+                }
+            };
         }
         let sender = match self.pc.add_track(track, &[blob::STREAM]) {
             Ok(sender) => sender,
@@ -537,7 +572,13 @@ impl Link {
         let senders: Vec<RtpSender> = {
             let mut state = self.state.lock();
             state.paused = !sending;
-            state.senders.iter().map(|(_, sender, _)| sender.clone()).collect()
+            // One whose track is off stays off until its label comes back.
+            state
+                .senders
+                .iter()
+                .filter(|(label, _, _)| !sending || !state.idle.contains(label))
+                .map(|(_, sender, _)| sender.clone())
+                .collect()
         };
         // Outside the lock: a sender's parameters are set on the signaling thread, whose callbacks take it.
         if senders.iter().all(|sender| set_active(sender, sending)) {
@@ -617,16 +658,34 @@ fn selected_pair(stats: &[RtcStats]) -> PolarDirectStats {
         }
         _ => None,
     });
-    let pair = stats.iter().find_map(|s| match s {
-        RtcStats::CandidatePair(p) if Some(&p.rtc.id) == selected.as_ref() => Some(p),
-        _ => None,
-    });
-    // Without a transport that names one, the nominated pair is the one in use.
-    let pair = pair.or_else(|| {
-        stats.iter().find_map(|s| match s {
-            RtcStats::CandidatePair(p) if p.candidate_pair.nominated => Some(p),
+    let pairs: Vec<&CandidatePairStats> = stats
+        .iter()
+        .filter_map(|s| match s {
+            RtcStats::CandidatePair(p) => Some(p),
             _ => None,
         })
+        .collect();
+    // The pair the transport names; else, of those that work, the one that last brought a packet. After an ICE
+    // restart, and where UDP and TCP pairs both connected, the first nominated pair was often one the media had left.
+    let pair = pairs.iter().copied().find(|p| Some(&p.rtc.id) == selected.as_ref()).or_else(|| {
+        pairs
+            .iter()
+            .copied()
+            .filter(|p| {
+                p.candidate_pair.nominated
+                    || p.candidate_pair.state == Some(IceCandidatePairState::Succeeded)
+            })
+            .max_by(|a, b| {
+                let a = (
+                    &a.candidate_pair.last_packet_received_timestamp,
+                    a.candidate_pair.bytes_received,
+                );
+                let b = (
+                    &b.candidate_pair.last_packet_received_timestamp,
+                    b.candidate_pair.bytes_received,
+                );
+                a.0.total_cmp(b.0).then(a.1.cmp(&b.1))
+            })
     });
     if let Some(pair) = pair {
         let pair = &pair.candidate_pair;
@@ -658,7 +717,10 @@ fn selected_pair(stats: &[RtcStats]) -> PolarDirectStats {
     }
     for s in stats {
         match s {
-            RtcStats::InboundRtp(r) => out.packets_lost_inbound += r.received.packets_lost,
+            RtcStats::InboundRtp(r) => {
+                out.packets_lost_inbound += r.received.packets_lost;
+                out.rtp_packets_received += r.received.packets_received;
+            }
             RtcStats::RemoteInboundRtp(r) => out.packets_lost_outbound += r.received.packets_lost,
             _ => {}
         }
@@ -821,7 +883,7 @@ fn blob_label(label: &str) -> bool {
         && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// Stops sending the track `label`; the next offer says so.
+/// Stops sending the track `label`: its sender sends nothing until the same label is added again.
 ///
 /// # Safety
 /// `label` must be NUL-terminated UTF-8.
@@ -830,16 +892,22 @@ pub unsafe extern "C" fn polar_direct_link_remove(link_id: u64, label: *const c_
     guarded(|| {
         let Some(link) = link(link_id) else { return ERR_NO_LINK };
         let Some(label) = text(label) else { return ERR_ARGUMENT };
-        let removed = {
-            let mut state = link.state.lock();
-            let index = state.senders.iter().position(|(l, _, _)| *l == label);
-            index.map(|i| state.senders.remove(i))
+        // Turned off on its sender, which with its cryptor and section waits for the same label to come back
+        // (add_audio, add_video): its section is never another label's, and coming back needs no new description.
+        // Its track stays on it until then, sending nothing: one taken off did not send again once put back.
+        let sender = {
+            let state = link.state.lock();
+            if state.idle.contains(&label) {
+                return ERR_ARGUMENT;
+            }
+            state.senders.iter().find(|(l, _, _)| *l == label).map(|(_, sender, _)| sender.clone())
         };
-        let Some((_, sender, cryptor)) = removed else { return ERR_ARGUMENT };
-        cryptor.on_state_change(None);
-        cryptor.set_enabled(false);
-        match link.pc.remove_track(sender) {
-            Ok(()) => OK,
+        let Some(sender) = sender else { return ERR_ARGUMENT };
+        match set_active(&sender, false).then_some(()).ok_or("its encodings would not turn off") {
+            Ok(()) => {
+                link.state.lock().idle.insert(label);
+                OK
+            }
             Err(error) => {
                 link.fail(&format!("removing {} failed: {}", label, error));
                 ERR_FAILED
