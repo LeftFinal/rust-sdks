@@ -31,6 +31,7 @@ use thiserror::Error;
 pub(crate) mod conversion;
 
 pub mod cabi;
+pub mod direct;
 pub mod proto;
 pub mod server;
 
