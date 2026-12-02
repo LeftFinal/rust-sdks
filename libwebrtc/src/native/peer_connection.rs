@@ -190,6 +190,8 @@ impl From<RtcConfiguration> for sys_pc::ffi::RtcConfiguration {
             continual_gathering_policy: value.continual_gathering_policy.into(),
             ice_transport_type: value.ice_transport_type.into(),
             enable_sctp_snap: value.enable_sctp_snap,
+            min_port: value.min_port,
+            max_port: value.max_port,
         }
     }
 }

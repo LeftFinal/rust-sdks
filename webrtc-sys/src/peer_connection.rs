@@ -104,6 +104,9 @@ pub mod ffi {
         // WARP/SNAP: enable SCTP-INIT-in-SDP. Must be carried consistently across
         // create + set_configuration (it is an immutable RTCConfiguration field).
         pub enable_sctp_snap: bool,
+        // The local ports ICE may bind, both ends included; 0 leaves either end to the OS.
+        pub min_port: u16,
+        pub max_port: u16,
     }
 
     extern "C++" {

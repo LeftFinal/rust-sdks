@@ -56,6 +56,8 @@ webrtc::PeerConnectionInterface::RTCConfiguration to_native_rtc_configuration(
           config.ice_transport_type);
 
   rtc_config.enable_sctp_snap = config.enable_sctp_snap;
+  rtc_config.port_allocator_config.min_port = config.min_port;
+  rtc_config.port_allocator_config.max_port = config.max_port;
 
   return rtc_config;
 }

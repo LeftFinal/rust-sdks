@@ -60,6 +60,11 @@ pub struct RtcConfiguration {
     /// `enable_sctp_snap` RTCConfiguration field, so it must be set the same at
     /// PeerConnection creation and every set_configuration.
     pub enable_sctp_snap: bool,
+    /// The lowest and highest local port ICE may bind, for UDP and TCP alike; 0 leaves that end to
+    /// the operating system. A device behind a router with one forwarded port sets both to it, so
+    /// that a peer can reach it from behind almost any NAT.
+    pub min_port: u16,
+    pub max_port: u16,
 }
 
 impl Default for RtcConfiguration {
@@ -69,6 +74,8 @@ impl Default for RtcConfiguration {
             continual_gathering_policy: ContinualGatheringPolicy::GatherContinually,
             ice_transport_type: IceTransportsType::All,
             enable_sctp_snap: false,
+            min_port: 0,
+            max_port: 0,
         }
     }
 }

@@ -346,6 +346,8 @@ mod tests {
             continual_gathering_policy: ContinualGatheringPolicy::GatherOnce,
             ice_transport_type: IceTransportsType::All,
             enable_sctp_snap: false,
+            min_port: 0,
+            max_port: 0,
         };
 
         let bob = factory.create_peer_connection(config.clone()).unwrap();
