@@ -71,7 +71,11 @@ use livekit::{
 use parking_lot::Mutex;
 
 use crate::{
-    server::{audio_source::FfiAudioSource, room::FfiTrack, video_source::FfiVideoSource},
+    server::{
+        audio_source::FfiAudioSource,
+        room::{FfiRoom, FfiTrack},
+        video_source::FfiVideoSource,
+    },
     FfiHandleId, FFI_SERVER,
 };
 
@@ -993,9 +997,11 @@ pub extern "C" fn polar_direct_link_set_sending(link_id: u64, sending: bool) -> 
     })
 }
 
-/// Sets how the video sent under `label` is encoded, as a room's track of the same kind is: its ceiling in bits a
-/// second and frames a second (0 for none of the link's own), and what gives way under pressure: 0 frames, the
-/// picture's size kept; 1 the size, its frames kept; 2 both in turn. Applies at once, on a sender sending or not.
+/// Sets how the media sent under `label` is encoded, as a room's track of the same kind is: its ceiling in bits a
+/// second and frames a second (0 for none of the link's own), what gives way under pressure: 0 frames, the
+/// picture's size kept; 1 the size, its frames kept; 2 both in turn; and how many times smaller than its source a
+/// video is sent (1 or less: its own size), for a receiver that asked for less. Applies at once, sending or not;
+/// for a microphone only the ceiling counts.
 ///
 /// # Safety
 /// `label` must be NUL-terminated UTF-8.
@@ -1006,6 +1012,7 @@ pub unsafe extern "C" fn polar_direct_link_set_encoding(
     max_bitrate: u64,
     max_framerate: f64,
     degradation: i32,
+    scale_down_by: f64,
 ) -> i32 {
     guarded(|| {
         let Some(link) = link(link_id) else { return ERR_NO_LINK };
@@ -1026,12 +1033,63 @@ pub unsafe extern "C" fn polar_direct_link_set_encoding(
         for encoding in parameters.encodings.iter_mut() {
             encoding.max_bitrate = (max_bitrate > 0).then_some(max_bitrate);
             encoding.max_framerate = (max_framerate > 0.0).then_some(max_framerate);
+            encoding.scale_resolution_down_by = (scale_down_by > 1.0).then_some(scale_down_by);
         }
         parameters.set_degradation_preference(preference);
         match sender.set_parameters(parameters) {
             Ok(()) => OK,
             Err(error) => {
                 link.fail(&format!("encoding {} could not be set: {}", label, error));
+                ERR_FAILED
+            }
+        }
+    })
+}
+
+/// Sets the ceiling of a microphone the room publishes, in bits a second, at once and with no new description:
+/// a call's quality changed in the middle of it (Polar #946), which a new publication would cut. 0 removes it.
+#[no_mangle]
+pub extern "C" fn polar_track_set_audio_bitrate(track_handle: u64, max_bitrate: u64) -> i32 {
+    guarded(|| {
+        let sender = match FFI_SERVER.retrieve_handle::<FfiTrack>(track_handle) {
+            Ok(track) => match &track.track {
+                Track::LocalAudio(audio) => audio.rtp_sender(),
+                _ => return ERR_ARGUMENT,
+            },
+            Err(_) => return ERR_ARGUMENT,
+        };
+        let Some(sender) = sender else { return ERR_ARGUMENT };
+        let mut parameters = sender.parameters();
+        for encoding in parameters.encodings.iter_mut() {
+            encoding.max_bitrate = (max_bitrate > 0).then_some(max_bitrate);
+        }
+        match sender.set_parameters(parameters) {
+            Ok(()) => OK,
+            Err(error) => {
+                log::warn!("a microphone's bitrate could not be set: {}", error);
+                ERR_FAILED
+            }
+        }
+    })
+}
+
+/// Restarts the room's publisher connection's bandwidth estimate from `bps` (Polar #946): after a call's
+/// media came back from a direct path, the room's estimate is what audio alone needed meanwhile, and the
+/// camera climbed back from there for twenty seconds and more. 0 leaves the estimate be.
+#[no_mangle]
+pub extern "C" fn polar_room_set_start_bitrate(room_handle: u64, bps: u64) -> i32 {
+    guarded(|| {
+        let room = match FFI_SERVER.retrieve_handle::<FfiRoom>(room_handle) {
+            Ok(room) => room,
+            Err(_) => return ERR_ARGUMENT,
+        };
+        if bps == 0 {
+            return OK;
+        }
+        match room.inner.room.set_publisher_bitrate(BitrateSettings { start_bitrate_bps: Some(bps), ..Default::default() }) {
+            Ok(()) => OK,
+            Err(error) => {
+                log::warn!("the room's start bitrate could not be set: {}", error);
                 ERR_FAILED
             }
         }

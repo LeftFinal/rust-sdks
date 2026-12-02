@@ -149,6 +149,12 @@ impl LocalAudioTrack {
         self.inner.info.read().transceiver.clone()
     }
 
+    /// The RTP sender the track is published through, once it is: for its encoding to be set
+    /// while it is sent, which a new publication would interrupt (Polar).
+    pub fn rtp_sender(&self) -> Option<libwebrtc::rtp_sender::RtpSender> {
+        self.transceiver().map(|transceiver| transceiver.sender())
+    }
+
     pub(crate) fn set_transceiver(&self, transceiver: Option<RtpTransceiver>) {
         self.inner.info.write().transceiver = transceiver;
     }

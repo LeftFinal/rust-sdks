@@ -908,6 +908,16 @@ impl Room {
         self.inner.rtc_engine.drop_disconnected_updates(enabled);
     }
 
+    /// Applies bitrate settings to the publisher connection's bandwidth estimator (Polar): a start
+    /// resets its estimate, as after a call's media comes back to the room from another path with
+    /// the estimate run down to what audio alone needed.
+    pub fn set_publisher_bitrate(
+        &self,
+        settings: libwebrtc::peer_connection::BitrateSettings,
+    ) -> Result<(), libwebrtc::RtcError> {
+        self.inner.rtc_engine.session().publisher().peer_connection().set_bitrate(settings)
+    }
+
     /// Test-only: the publisher transport's current connection state. Lets a test assert
     /// that teardown really closed the transport, rather than inferring it from room-level
     /// state that can reach `Disconnected` while the transport is still open.
