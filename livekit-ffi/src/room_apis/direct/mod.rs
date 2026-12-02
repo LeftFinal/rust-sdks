@@ -50,8 +50,8 @@ use livekit::{
             EncryptionAlgorithm, EncryptionState, FrameCryptor, KeyProvider, KeyProviderOptions,
         },
         peer_connection::{
-            AnswerOptions, IceConnectionState, IceGatheringState, OfferOptions, PeerConnection,
-            PeerConnectionState,
+            AnswerOptions, BitrateSettings, IceConnectionState, IceGatheringState, OfferOptions,
+            PeerConnection, PeerConnectionState,
         },
         peer_connection_factory::{
             native::PeerConnectionFactoryExt, ContinualGatheringPolicy, IceServer, RtcConfiguration,
@@ -59,7 +59,10 @@ use livekit::{
         rtp_sender::RtpSender,
         rtp_transceiver::{RtpTransceiverDirection, RtpTransceiverInit},
         session_description::{SdpType, SessionDescription},
-        stats::{CandidatePairStats, IceCandidatePairState, IceCandidateType, RtcStats},
+        stats::{
+            CandidatePairStats, IceCandidatePairState, IceCandidateType, QualityLimitationReason,
+            RtcStats,
+        },
         video_source::RtcVideoSource,
         MediaType,
     },
@@ -116,6 +119,14 @@ pub struct PolarDirectStats {
     pub remote_protocol: i32,
     /// RTP packets received on every track together: what tells media still comes, apart from RTCP and checks.
     pub rtp_packets_received: u64,
+    /// What the bandwidth estimator lets the path carry now, in bits a second; -1 unknown.
+    pub available_outgoing_bitrate: f64,
+    /// The largest video sent now, and what its encoder aims for in bits a second (0 where no video goes).
+    pub video_width: u32,
+    pub video_height: u32,
+    pub video_target_bitrate: f64,
+    /// What holds that video back: 0 nothing, 1 the CPU, 2 the bandwidth, 3 something else.
+    pub video_limitation: i32,
 }
 
 struct Pending {
@@ -651,7 +662,11 @@ fn protocol(name: &str) -> i32 {
 }
 
 fn selected_pair(stats: &[RtcStats]) -> PolarDirectStats {
-    let mut out = PolarDirectStats { round_trip_ms: -1.0, ..Default::default() };
+    let mut out = PolarDirectStats {
+        round_trip_ms: -1.0,
+        available_outgoing_bitrate: -1.0,
+        ..Default::default()
+    };
     let selected = stats.iter().find_map(|s| match s {
         RtcStats::Transport(t) if !t.transport.selected_candidate_pair_id.is_empty() => {
             Some(t.transport.selected_candidate_pair_id.clone())
@@ -697,6 +712,9 @@ fn selected_pair(stats: &[RtcStats]) -> PolarDirectStats {
             out.round_trip_ms =
                 pair.total_round_trip_time * 1000.0 / pair.responses_received as f64;
         }
+        if pair.available_outgoing_bitrate > 0.0 {
+            out.available_outgoing_bitrate = pair.available_outgoing_bitrate;
+        }
         out.packets_sent = pair.packets_sent;
         out.packets_received = pair.packets_received;
         out.bytes_sent = pair.bytes_sent;
@@ -722,6 +740,19 @@ fn selected_pair(stats: &[RtcStats]) -> PolarDirectStats {
                 out.rtp_packets_received += r.received.packets_received;
             }
             RtcStats::RemoteInboundRtp(r) => out.packets_lost_outbound += r.received.packets_lost,
+            RtcStats::OutboundRtp(r)
+                if r.stream.kind == "video" && r.outbound.frame_width >= out.video_width =>
+            {
+                out.video_width = r.outbound.frame_width;
+                out.video_height = r.outbound.frame_height;
+                out.video_target_bitrate = r.outbound.target_bitrate;
+                out.video_limitation = match r.outbound.quality_limitation_reason {
+                    QualityLimitationReason::None => 0,
+                    QualityLimitationReason::Cpu => 1,
+                    QualityLimitationReason::Bandwidth => 2,
+                    QualityLimitationReason::Other => 3,
+                };
+            }
             _ => {}
         }
     }
@@ -1030,6 +1061,25 @@ pub unsafe extern "C" fn polar_direct_link_accept(
         };
         FFI_SERVER.async_runtime.spawn(link.accept(remote));
         OK
+    })
+}
+
+/// Restarts the link's bandwidth estimate from `bps`: what is known of the path already, where the
+/// estimator would begin far under it and its encoders with small frames. 0 leaves the estimate be.
+#[no_mangle]
+pub extern "C" fn polar_direct_link_set_start_bitrate(link_id: u64, bps: u64) -> i32 {
+    guarded(|| {
+        let Some(link) = link(link_id) else { return ERR_NO_LINK };
+        if bps == 0 {
+            return OK;
+        }
+        match link.pc.set_bitrate(BitrateSettings { start_bitrate_bps: Some(bps), ..Default::default() }) {
+            Ok(()) => OK,
+            Err(error) => {
+                log::warn!("direct link {}: start bitrate not set: {}", link_id, error);
+                ERR_FAILED
+            }
+        }
     })
 }
 
