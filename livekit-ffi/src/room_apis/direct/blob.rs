@@ -45,6 +45,17 @@ const EXTENSIONS: &[&str] = &[
     "urn:ietf:params:rtp-hdrext:csrc-audio-level",
 ];
 
+/// Kept in EXTENSIONS for its place, but never named, whichever side wrote the blob: negotiated, a
+/// phone's camera went with the sensor's turn in a header and came out lying on its side, as the
+/// receiving side's frames are drawn as they are. Left out, the sender turns the picture before
+/// encoding it, as it does through the media server, which has no such extension.
+const LEFT_OUT: &[&str] = &["urn:3gpp:video-orientation"];
+
+/// Whether a blob may name the extension at `index` in EXTENSIONS.
+fn named(index: usize) -> bool {
+    EXTENSIONS.get(index).is_some_and(|uri| !LEFT_OUT.contains(uri))
+}
+
 /// The RTCP feedback a codec can carry, by bit. Append only.
 const FEEDBACK: &[&str] = &["goog-remb", "transport-cc", "ccm fir", "nack", "nack pli"];
 
@@ -385,7 +396,9 @@ pub fn compact(
                 let uri = words.next();
                 if let (Some(id), Some(uri)) = (id, uri) {
                     if let Some(index) = EXTENSIONS.iter().position(|known| *known == uri) {
-                        section.extensions.push((id, index as u8));
+                        if named(index) {
+                            section.extensions.push((id, index as u8));
+                        }
                     }
                 }
             }
@@ -595,8 +608,9 @@ pub fn parse(blob: &str) -> Result<Blob, String> {
                 let (Ok(id), Ok(index)) = (id.parse::<u8>(), index.parse::<u8>()) else {
                     return Err(format!("unreadable extension: {}", extension));
                 };
-                // One added to EXTENSIONS by a newer build is left out, as an unknown one is when compacting.
-                if (index as usize) < EXTENSIONS.len() {
+                // One added to EXTENSIONS by a newer build is left out, as an unknown one is when compacting,
+                // and so is one an older build still names.
+                if named(index as usize) {
                     extensions.push((id, index));
                 }
             }
@@ -765,6 +779,31 @@ a=ssrc-group:FID 555 666\r\na=ssrc:555 cname:x\r\na=ssrc:666 cname:x\r\n";
         // Compacting the rebuilt description gives the same blob, save the candidates it carries anew.
         let again = compact(&sdp, Kind::Offer, &[], &HashMap::new()).unwrap();
         assert_eq!(parse(&again).unwrap().sections, parsed.sections);
+    }
+
+    #[test]
+    fn leaves_video_orientation_out() {
+        // Offered by this side's library: not named in the blob.
+        let offer = OFFER.replace(
+            "a=mid:1\r\na=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid\r\n",
+            "a=mid:1\r\na=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid\r\na=extmap:13 urn:3gpp:video-orientation\r\n",
+        );
+        let blob = compact(&offer, Kind::Offer, &[], &HashMap::new()).unwrap();
+        assert_eq!(parse(&blob).unwrap().sections[1].extensions, vec![(4, 0)]);
+        // Named by an older build's blob: not put in the description this side's library is given.
+        let orientation = EXTENSIONS.iter().position(|uri| *uri == "urn:3gpp:video-orientation").unwrap();
+        let older = blob
+            .lines()
+            .map(|line| match line.starts_with("m v") {
+                true => line.replacen(" 4=0", &format!(" 4=0,13={}", orientation), 1),
+                false => line.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_ne!(older, blob);
+        let parsed = parse(&older).unwrap();
+        assert_eq!(parsed.sections[1].extensions, vec![(4, 0)]);
+        assert!(!parsed.to_sdp(3).contains("video-orientation"));
     }
 
     #[test]
