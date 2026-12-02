@@ -56,6 +56,7 @@ use livekit::{
         peer_connection_factory::{
             native::PeerConnectionFactoryExt, ContinualGatheringPolicy, IceServer, RtcConfiguration,
         },
+        rtp_parameters::DegradationPreference,
         rtp_sender::RtpSender,
         rtp_transceiver::{RtpTransceiverDirection, RtpTransceiverInit},
         session_description::{SdpType, SessionDescription},
@@ -127,6 +128,12 @@ pub struct PolarDirectStats {
     pub video_target_bitrate: f64,
     /// What holds that video back: 0 nothing, 1 the CPU, 2 the bandwidth, 3 something else.
     pub video_limitation: i32,
+    /// Frames a second of the largest video sent.
+    pub video_fps: f64,
+    /// The largest video received now and its frames a second (0 where none comes).
+    pub video_in_width: u32,
+    pub video_in_height: u32,
+    pub video_in_fps: f64,
 }
 
 struct Pending {
@@ -738,6 +745,11 @@ fn selected_pair(stats: &[RtcStats]) -> PolarDirectStats {
             RtcStats::InboundRtp(r) => {
                 out.packets_lost_inbound += r.received.packets_lost;
                 out.rtp_packets_received += r.received.packets_received;
+                if r.stream.kind == "video" && r.inbound.frame_width >= out.video_in_width {
+                    out.video_in_width = r.inbound.frame_width;
+                    out.video_in_height = r.inbound.frame_height;
+                    out.video_in_fps = r.inbound.frames_per_second;
+                }
             }
             RtcStats::RemoteInboundRtp(r) => out.packets_lost_outbound += r.received.packets_lost,
             RtcStats::OutboundRtp(r)
@@ -746,6 +758,7 @@ fn selected_pair(stats: &[RtcStats]) -> PolarDirectStats {
                 out.video_width = r.outbound.frame_width;
                 out.video_height = r.outbound.frame_height;
                 out.video_target_bitrate = r.outbound.target_bitrate;
+                out.video_fps = r.outbound.frames_per_second;
                 out.video_limitation = match r.outbound.quality_limitation_reason {
                     QualityLimitationReason::None => 0,
                     QualityLimitationReason::Cpu => 1,
@@ -977,6 +990,51 @@ pub extern "C" fn polar_direct_link_set_sending(link_id: u64, sending: bool) -> 
     guarded(|| {
         let Some(link) = link(link_id) else { return ERR_NO_LINK };
         link.set_sending(sending)
+    })
+}
+
+/// Sets how the video sent under `label` is encoded, as a room's track of the same kind is: its ceiling in bits a
+/// second and frames a second (0 for none of the link's own), and what gives way under pressure: 0 frames, the
+/// picture's size kept; 1 the size, its frames kept; 2 both in turn. Applies at once, on a sender sending or not.
+///
+/// # Safety
+/// `label` must be NUL-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn polar_direct_link_set_encoding(
+    link_id: u64,
+    label: *const c_char,
+    max_bitrate: u64,
+    max_framerate: f64,
+    degradation: i32,
+) -> i32 {
+    guarded(|| {
+        let Some(link) = link(link_id) else { return ERR_NO_LINK };
+        let Some(label) = text(label) else { return ERR_ARGUMENT };
+        let preference = match degradation {
+            0 => DegradationPreference::MaintainResolution,
+            1 => DegradationPreference::MaintainFramerate,
+            2 => DegradationPreference::Balanced,
+            _ => return ERR_ARGUMENT,
+        };
+        let sender = {
+            let state = link.state.lock();
+            state.senders.iter().find(|(l, _, _)| *l == label).map(|(_, sender, _)| sender.clone())
+        };
+        let Some(sender) = sender else { return ERR_ARGUMENT };
+        // Outside the lock, as set_active: a sender's parameters are set on the signaling thread.
+        let mut parameters = sender.parameters();
+        for encoding in parameters.encodings.iter_mut() {
+            encoding.max_bitrate = (max_bitrate > 0).then_some(max_bitrate);
+            encoding.max_framerate = (max_framerate > 0.0).then_some(max_framerate);
+        }
+        parameters.set_degradation_preference(preference);
+        match sender.set_parameters(parameters) {
+            Ok(()) => OK,
+            Err(error) => {
+                link.fail(&format!("encoding {} could not be set: {}", label, error));
+                ERR_FAILED
+            }
+        }
     })
 }
 
