@@ -163,6 +163,11 @@ struct State {
     pending: Option<Pending>,
     remote_labels: HashMap<String, String>,
     remote_version: u64,
+    // This side's offer is out and its answer not yet taken.
+    awaiting_answer: bool,
+    // An offer asked for meanwhile, made once the answer is in: two at once, the first answer was taken for the
+    // second offer and the second refused, and an answer with fewer sections than its offer fails (Polar #951).
+    offer_again: bool,
 }
 
 struct Link {
@@ -179,6 +184,11 @@ struct Link {
     rounds: AtomicU64,
     negotiation: tokio::sync::Mutex<()>,
     state: Mutex<State>,
+    /// Held while a track is put on, taken off or has its sender's parameters changed, from whatever thread asks.
+    /// Two adds of one label at once both found it absent and made two senders, two sections under one msid that the
+    /// far side refused whole; and a sender's parameters read on one thread were set after another's, which libwebrtc
+    /// refuses (Polar #951). Never taken on the signaling thread, whose callbacks take `state`.
+    tracks: Mutex<()>,
 }
 
 static LINKS: LazyLock<Mutex<HashMap<u64, Arc<Link>>>> = LazyLock::new(Default::default);
@@ -470,6 +480,14 @@ impl Link {
 
     async fn offer(self: Arc<Self>, ice_restart: bool) {
         let _turn = self.negotiation.lock().await;
+        // A new try (an ICE restart) goes at once: it is what follows an answer that never came.
+        {
+            let mut state = self.state.lock();
+            if state.awaiting_answer && !ice_restart {
+                state.offer_again = true;
+                return;
+            }
+        }
         let result = async {
             let options = OfferOptions {
                 ice_restart,
@@ -480,8 +498,9 @@ impl Link {
             self.set_local(offer, blob::Kind::Offer).await
         }
         .await;
-        if let Err(error) = result {
-            self.fail(&format!("the offer failed: {}", error));
+        match result {
+            Ok(()) => self.state.lock().awaiting_answer = true,
+            Err(error) => self.fail(&format!("the offer failed: {}", error)),
         }
     }
 
@@ -515,6 +534,17 @@ impl Link {
         .await;
         if let Err(error) = result {
             self.fail(&format!("the far side's description failed: {}", error));
+            return;
+        }
+        if remote.kind == blob::Kind::Answer {
+            let again = {
+                let mut state = self.state.lock();
+                state.awaiting_answer = false;
+                std::mem::take(&mut state.offer_again)
+            };
+            if again {
+                FFI_SERVER.async_runtime.spawn(self.clone().offer(false));
+            }
         }
     }
 
@@ -535,40 +565,48 @@ impl Link {
     }
 
     fn add_track(self: &Arc<Self>, label: &str, track: MediaStreamTrack) -> i32 {
+        // Said once the lock is let go: failing calls back into the app, which may change the link's tracks.
+        let result = {
+            let _tracks = self.tracks.lock();
+            self.add_track_locked(label, track)
+        };
+        result.unwrap_or_else(|error| {
+            self.fail(&error);
+            ERR_FAILED
+        })
+    }
+
+    fn add_track_locked(
+        self: &Arc<Self>,
+        label: &str,
+        track: MediaStreamTrack,
+    ) -> Result<i32, String> {
         // A label sent before goes back onto its own sender and section, which the other side already reads as
         // that label: no new description, and a section is never taken over by another label.
         let again = {
             let state = self.state.lock();
             match state.senders.iter().find(|(l, _, _)| l == label) {
                 Some((_, sender, _)) if state.idle.contains(label) => Some(sender.clone()),
-                Some(_) => return ERR_ARGUMENT,
+                Some(_) => return Ok(ERR_ARGUMENT),
                 None => None,
             }
         };
         if let Some(sender) = again {
-            return match sender.set_track(Some(track)) {
-                Ok(()) => {
-                    let paused = {
-                        let mut state = self.state.lock();
-                        state.idle.remove(label);
-                        state.paused
-                    };
-                    set_active(&sender, !paused);
-                    OK
-                }
-                Err(error) => {
-                    self.fail(&format!("putting {} back failed: {}", label, error));
-                    ERR_FAILED
-                }
+            sender
+                .set_track(Some(track))
+                .map_err(|error| format!("putting {} back failed: {}", label, error))?;
+            let paused = {
+                let mut state = self.state.lock();
+                state.idle.remove(label);
+                state.paused
             };
+            set_active(&sender, !paused);
+            return Ok(OK);
         }
-        let sender = match self.pc.add_track(track, &[blob::STREAM]) {
-            Ok(sender) => sender,
-            Err(error) => {
-                self.fail(&format!("adding {} failed: {}", label, error));
-                return ERR_FAILED;
-            }
-        };
+        let sender = self
+            .pc
+            .add_track(track, &[blob::STREAM])
+            .map_err(|error| format!("adding {} failed: {}", label, error))?;
         let cryptor = FrameCryptor::new_for_rtp_sender(
             self.runtime.pc_factory(),
             self.local_identity.clone(),
@@ -587,10 +625,11 @@ impl Link {
         if paused {
             set_active(&sender, false);
         }
-        OK
+        Ok(OK)
     }
 
     fn set_sending(&self, sending: bool) -> i32 {
+        let _tracks = self.tracks.lock();
         let senders: Vec<RtpSender> = {
             let mut state = self.state.lock();
             state.paused = !sending;
@@ -847,6 +886,7 @@ pub unsafe extern "C" fn polar_direct_link_create(
             rounds: AtomicU64::new(0),
             negotiation: tokio::sync::Mutex::new(()),
             state: Mutex::new(State::default()),
+            tracks: Mutex::new(()),
         });
         link.watch();
         LINKS.lock().insert(id, link);
@@ -943,23 +983,31 @@ pub unsafe extern "C" fn polar_direct_link_remove(link_id: u64, label: *const c_
         // Turned off on its sender, which with its cryptor and section waits for the same label to come back
         // (add_audio, add_video): its section is never another label's, and coming back needs no new description.
         // Its track stays on it until then, sending nothing: one taken off did not send again once put back.
-        let sender = {
-            let state = link.state.lock();
-            if state.idle.contains(&label) {
-                return ERR_ARGUMENT;
+        let turned_off = {
+            let _tracks = link.tracks.lock();
+            let sender = {
+                let state = link.state.lock();
+                if state.idle.contains(&label) {
+                    return ERR_ARGUMENT;
+                }
+                state
+                    .senders
+                    .iter()
+                    .find(|(l, _, _)| *l == label)
+                    .map(|(_, sender, _)| sender.clone())
+            };
+            let Some(sender) = sender else { return ERR_ARGUMENT };
+            let off = set_active(&sender, false);
+            if off {
+                link.state.lock().idle.insert(label.clone());
             }
-            state.senders.iter().find(|(l, _, _)| *l == label).map(|(_, sender, _)| sender.clone())
+            off
         };
-        let Some(sender) = sender else { return ERR_ARGUMENT };
-        match set_active(&sender, false).then_some(()).ok_or("its encodings would not turn off") {
-            Ok(()) => {
-                link.state.lock().idle.insert(label);
-                OK
-            }
-            Err(error) => {
-                link.fail(&format!("removing {} failed: {}", label, error));
-                ERR_FAILED
-            }
+        if turned_off {
+            OK
+        } else {
+            link.fail(&format!("removing {} failed: its encodings would not turn off", label));
+            ERR_FAILED
         }
     })
 }
@@ -1023,20 +1071,28 @@ pub unsafe extern "C" fn polar_direct_link_set_encoding(
             2 => DegradationPreference::Balanced,
             _ => return ERR_ARGUMENT,
         };
-        let sender = {
-            let state = link.state.lock();
-            state.senders.iter().find(|(l, _, _)| *l == label).map(|(_, sender, _)| sender.clone())
+        let result = {
+            let _tracks = link.tracks.lock();
+            let sender = {
+                let state = link.state.lock();
+                state
+                    .senders
+                    .iter()
+                    .find(|(l, _, _)| *l == label)
+                    .map(|(_, sender, _)| sender.clone())
+            };
+            let Some(sender) = sender else { return ERR_ARGUMENT };
+            // Outside the state's lock, as set_active: a sender's parameters are set on the signaling thread.
+            let mut parameters = sender.parameters();
+            for encoding in parameters.encodings.iter_mut() {
+                encoding.max_bitrate = (max_bitrate > 0).then_some(max_bitrate);
+                encoding.max_framerate = (max_framerate > 0.0).then_some(max_framerate);
+                encoding.scale_resolution_down_by = (scale_down_by > 1.0).then_some(scale_down_by);
+            }
+            parameters.set_degradation_preference(preference);
+            sender.set_parameters(parameters)
         };
-        let Some(sender) = sender else { return ERR_ARGUMENT };
-        // Outside the lock, as set_active: a sender's parameters are set on the signaling thread.
-        let mut parameters = sender.parameters();
-        for encoding in parameters.encodings.iter_mut() {
-            encoding.max_bitrate = (max_bitrate > 0).then_some(max_bitrate);
-            encoding.max_framerate = (max_framerate > 0.0).then_some(max_framerate);
-            encoding.scale_resolution_down_by = (scale_down_by > 1.0).then_some(scale_down_by);
-        }
-        parameters.set_degradation_preference(preference);
-        match sender.set_parameters(parameters) {
+        match result {
             Ok(()) => OK,
             Err(error) => {
                 link.fail(&format!("encoding {} could not be set: {}", label, error));
@@ -1086,7 +1142,10 @@ pub extern "C" fn polar_room_set_start_bitrate(room_handle: u64, bps: u64) -> i3
         if bps == 0 {
             return OK;
         }
-        match room.inner.room.set_publisher_bitrate(BitrateSettings { start_bitrate_bps: Some(bps), ..Default::default() }) {
+        match room.inner.room.set_publisher_bitrate(BitrateSettings {
+            start_bitrate_bps: Some(bps),
+            ..Default::default()
+        }) {
             Ok(()) => OK,
             Err(error) => {
                 log::warn!("the room's start bitrate could not be set: {}", error);
@@ -1189,7 +1248,10 @@ pub extern "C" fn polar_direct_link_set_start_bitrate(link_id: u64, bps: u64) ->
         if bps == 0 {
             return OK;
         }
-        match link.pc.set_bitrate(BitrateSettings { start_bitrate_bps: Some(bps), ..Default::default() }) {
+        match link
+            .pc
+            .set_bitrate(BitrateSettings { start_bitrate_bps: Some(bps), ..Default::default() })
+        {
             Ok(()) => OK,
             Err(error) => {
                 log::warn!("direct link {}: start bitrate not set: {}", link_id, error);

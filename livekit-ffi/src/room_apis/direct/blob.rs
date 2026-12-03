@@ -791,7 +791,8 @@ a=ssrc-group:FID 555 666\r\na=ssrc:555 cname:x\r\na=ssrc:666 cname:x\r\n";
         let blob = compact(&offer, Kind::Offer, &[], &HashMap::new()).unwrap();
         assert_eq!(parse(&blob).unwrap().sections[1].extensions, vec![(4, 0)]);
         // Named by an older build's blob: not put in the description this side's library is given.
-        let orientation = EXTENSIONS.iter().position(|uri| *uri == "urn:3gpp:video-orientation").unwrap();
+        let orientation =
+            EXTENSIONS.iter().position(|uri| *uri == "urn:3gpp:video-orientation").unwrap();
         let older = blob
             .lines()
             .map(|line| match line.starts_with("m v") {
